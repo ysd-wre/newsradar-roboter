@@ -23,6 +23,8 @@ jobs:
           ZIEL_PROJEKT: ysd-wre/newsradar
           ZIEL_SCHLUESSEL: ${{ secrets.ZIEL_SCHLUESSEL }}
           LESEPASSWORT: ${{ secrets.LESEPASSWORT }}
+          ABO_SCHLUESSEL: ${{ secrets.ABO_SCHLUESSEL }}
+          ABO_ADRESSE: https://nachrichtenblitz24.de
         run: /tmp/roboter
       # GitHub schaltet Zeitpläne nach 60 Tagen ohne Änderung ab. Darum gelegentlich ein Lebenszeichen.
       - name: Lebenszeichen
