@@ -40,6 +40,7 @@ struct Schlagzeile: Codable, Identifiable, Hashable {
     var ressort: Ressort?
     var suchthema: String?
     var zeitUnsicher: Bool?   // Feed gibt allen Meldungen dieselbe Uhrzeit
+    var land: String? = nil   // nur Blaulicht: Bundesland
 }
 
 /// Ein Ereignis, über das eine oder mehrere Quellen berichten, plus die daraus geschriebene Meldung.
@@ -212,6 +213,8 @@ actor Marken {
 final class FeedLeser: NSObject, XMLParserDelegate {
     let quelle: Quelle, suchthema: String?
     private(set) var eintraege = 0
+    private(set) var kanal = ""         // Titel des Feeds selbst
+    var hoechstalter: TimeInterval = 36 * 3600   // ältere Einträge fallen weg
     private var fertig: [Schlagzeile] = []
     private var imEintrag = false, tiefe = 0
     private var text = "", titel = "", anriss = "", link = "", datum = "", herkunft = "", kategorien: [String] = []
@@ -244,6 +247,7 @@ final class FeedLeser: NSObject, XMLParserDelegate {
 
     func parser(_ p: XMLParser, didEndElement e: String, namespaceURI ns: String?, qualifiedName q: String?) {
         if e == "item" || e == "entry" { abschluss(); imEintrag = false; return }
+        if !imEintrag, e == "title", kanal.isEmpty { kanal = Text.sauber(text) }
         guard imEintrag else { return }
         defer { tiefe -= 1; text = "" }
         guard tiefe == 1, !(q ?? "").hasPrefix("media:") else { return }
@@ -280,7 +284,7 @@ final class FeedLeser: NSObject, XMLParserDelegate {
         let jetzt = Date()
         var d = Text.datum(datum) ?? jetzt
         if d > jetzt { d = jetzt }
-        guard jetzt.timeIntervalSince(d) < 36 * 3600 else { return }
+        guard jetzt.timeIntervalSince(d) < hoechstalter else { return }
         let r = Text.ressort(link: l, kategorien: kategorien, titel: ti) ?? quelle.ressort
         fertig.append(.init(id: l, titel: ti, anriss: String(an.prefix(700)), quelle: name, link: l, datum: d, ressort: r, suchthema: suchthema, zeitUnsicher: nil))
     }
@@ -599,6 +603,8 @@ struct OnlineStand: Codable {
     var letzterUpload: Date?
     var huelle: String?              // Fassung der Online-App, die zuletzt hochgeladen wurde
     var videos: String?              // Prüfsumme der zuletzt hochgeladenen Videos (Online.Zusatz)
+    var abo: String?                 // Prüfsumme des letzten Uploads zur Abo-Fassung (Cloudflare)
+    var dokus: String?               // Prüfsumme des letzten Doku-Uploads zur Abo-Fassung
 
     var adresse: String { projekt.lowercased() == "\(besitzer).github.io".lowercased() ? "https://\(besitzer.lowercased()).github.io/" : "https://\(besitzer.lowercased()).github.io/\(projekt)/" }
 }
@@ -610,9 +616,10 @@ enum Online {
     // MARK: Inhalt
 
     struct Paket: Codable {
-        struct M: Codable { let q: String, t: String, l: String, z: Date?, a: String?, r: String? }   // r: Ressort, nur bei den Schlagzeilen (für den Roboter)
+        struct M: Codable { let q: String, t: String, l: String, z: Date?, a: String?, r: String?; var b: String? = nil }   // r: Ressort, nur bei den Schlagzeilen (für den Roboter); b: Bundesland (Blaulicht)
         struct A: Codable { let id: String, titel: String, absaetze: [String], ressort: String, signal: Int, zeit: Date, geschrieben: Date, meldungen: [M], kurve: [Int]?, neu: Date? }
         let stand: Date, artikel: [A], schlagzeilen: [M]
+        var blaulicht: [M]? = nil      // Reiter „Blaulicht“, nur vom Mac; der Roboter reicht ihn weiter
     }
     /// Redaktionen je Stunde, die letzten 24 Stunden, älteste zuerst. Ebenso in Webseite/app.js (kurvenwerte).
     static func kurve(_ meldungen: [Schlagzeile], jetzt: Date = Date()) -> [Int] {
@@ -624,7 +631,7 @@ enum Online {
         return stunden.map(\.count)
     }
     /// `frueher`: Uhrzeiten für „Neueste“ aus dem letzten Stand. Der Roboter kennt je Thema nur die 25 neuesten Berichte; die frühere Zeit gilt.
-    static func inhalt(_ themen: [Thema], jetzt: Date = Date(), frueher: [String: Date] = [:]) -> (daten: Data, pruefsumme: String, anzahl: Int) {
+    static func inhalt(_ themen: [Thema], jetzt: Date = Date(), frueher: [String: Date] = [:], blaulicht: [Paket.M]? = nil) -> (daten: Data, pruefsumme: String, anzahl: Int) {
         func m(_ s: Schlagzeile, _ anriss: Bool, ressort: Bool = false) -> Paket.M {
             .init(q: s.quelle, t: s.titel, l: s.link, z: s.zeitUnsicher == true ? nil : s.datum, a: anriss && !s.anriss.isEmpty ? String(s.anriss.prefix(260)) : nil, r: ressort ? s.ressort?.rawValue : nil)
         }
@@ -644,8 +651,12 @@ enum Online {
         let k = JSONEncoder()
         k.dateEncodingStrategy = .iso8601
         k.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        let summe = summe(((try? k.encode(artikel)) ?? Data()) + ((try? k.encode(Array(zeilen))) ?? Data()))
-        return ((try? k.encode(Paket(stand: jetzt, artikel: artikel, schlagzeilen: Array(zeilen)))) ?? Data(), summe, artikel.count)
+        let summe = summe(((try? k.encode(artikel)) ?? Data()) + ((try? k.encode(Array(zeilen))) ?? Data()) + ((try? k.encode(blaulicht ?? [])) ?? Data()))
+        return ((try? k.encode(Paket(stand: jetzt, artikel: artikel, schlagzeilen: Array(zeilen), blaulicht: blaulicht))) ?? Data(), summe, artikel.count)
+    }
+    /// Blaulicht-Meldungen für die Online-App (Bundesland in `b`).
+    static func blaulicht(_ l: [Schlagzeile]) -> [Paket.M] {
+        l.map { .init(q: $0.quelle, t: $0.titel, l: $0.link, z: $0.zeitUnsicher == true ? nil : $0.datum, a: $0.anriss.isEmpty ? nil : String($0.anriss.prefix(260)), r: nil, b: $0.land) }
     }
     static func summe(_ d: Data) -> String { SHA256.hash(data: d).map { String(format: "%02x", $0) }.joined() }
 
@@ -664,7 +675,8 @@ enum Online {
     struct Zusatz {
         var liste = Data("[]".utf8)
         var dateien: [String: (SymmetricKey) throws -> Data] = [:]
-        var summe: String { Online.summe(liste + Data(dateien.keys.sorted().joined(separator: "|").utf8)) }
+        var special: Data? = nil         // Sonntags-Special (special.json), nil = keins
+        var summe: String { Online.summe(liste + Data(dateien.keys.sorted().joined(separator: "|").utf8) + (special.map { Data("|special|".utf8) + $0 } ?? Data())) }
     }
 
     // MARK: Verschlüsseln
@@ -751,18 +763,19 @@ enum Online {
     }
 
     /// Ersetzt den kompletten Inhalt durch einen einzigen neuen Stand. Es bleibt kein Verlauf alter Meldungen.
-    static func ladeHoch(_ themen: [Thema], _ stand: OnlineStand, token: String, passwort: String, zusatz: Zusatz = Zusatz()) async throws -> OnlineStand {
+    static func ladeHoch(_ themen: [Thema], _ stand: OnlineStand, token: String, passwort: String, zusatz: Zusatz = Zusatz(), blaulicht: [Paket.M]? = nil) async throws -> OnlineStand {
         var s = stand
-        let n = inhalt(themen)
+        let n = inhalt(themen, blaulicht: blaulicht)
         let feste = huelle()
         let gesamt = summe(Data((n.pruefsumme + s.salz.base64EncodedString() + feste.keys.sorted().map { summe(feste[$0]!) }.joined() + zusatz.summe).utf8))
         s.huelle = huelleSumme()
         guard gesamt != s.pruefsumme else { s.letzterUpload = Date(); s.videos = zusatz.summe; return s }
         let p = "/repos/\(s.besitzer)/\(s.projekt)"
-        let salz = s.salz, liste = zusatz.liste
-        let (k, geheim, geheimeListe) = try await Task.detached { () throws -> (SymmetricKey, Data, Data) in
+        let salz = s.salz, liste = zusatz.liste, special = zusatz.special
+        let (k, geheim, geheimeListe, geheimesSpecial) = try await Task.detached { () throws -> (SymmetricKey, Data, Data, Data?) in
             let k = schluessel(passwort, salz)
-            return (k, try verschluesselt(n.daten, schluessel: k, salz: salz), try verschluesselt(liste, schluessel: k, salz: salz))
+            return (k, try verschluesselt(n.daten, schluessel: k, salz: salz), try verschluesselt(liste, schluessel: k, salz: salz),
+                    try special.map { try verschluesselt($0, schluessel: k, salz: salz) })
         }.value
 
         // Ein ganz leeres Projekt braucht zuerst irgendeine Datei
@@ -783,7 +796,9 @@ enum Online {
             }
         }
         var baum: [[String: Any]] = []
-        for (name, d) in feste.merging(["news.json": geheim, "videos.json": geheimeListe], uniquingKeysWith: { _, b in b }).sorted(by: { $0.key < $1.key }) {
+        var eigene = ["news.json": geheim, "videos.json": geheimeListe]
+        if let g = geheimesSpecial { eigene["special.json"] = g }
+        for (name, d) in feste.merging(eigene, uniquingKeysWith: { _, b in b }).sorted(by: { $0.key < $1.key }) {
             let sha = try await verlange("POST", p + "/git/blobs", token, ["content": d.base64EncodedString(), "encoding": "base64"], "sha")
             baum.append(["path": name, "mode": "100644", "type": "blob", "sha": sha])
         }
@@ -805,6 +820,153 @@ enum Online {
     }
 }
 
+/// Abo-Fassung bei Cloudflare (Server/): Inhalte gehen unverschlüsselt hoch, der Server prüft bei jedem Abruf das Abo.
+/// Mac und Roboter melden sich mit dem Hochlade-Schlüssel an. Protokoll: nie Schlüssel ausgeben.
+enum Abo {
+    static var basis: String { ProcessInfo.processInfo.environment["NEWSRADAR_ABO"] ?? "https://test.nachrichtenblitz24.de" }
+    struct Datei { let groesse: Int; let zeit: Date?; let von: String? }
+
+    private static let sitzung: URLSession = {
+        let k = URLSessionConfiguration.ephemeral
+        k.timeoutIntervalForRequest = 120
+        k.timeoutIntervalForResource = 30 * 60
+        return URLSession(configuration: k)
+    }()
+
+    private static func anfrage(_ art: String, _ pfad: String, _ schluessel: String, daten: Data? = nil, typ: String? = nil, von: String? = nil, basis: String = basis) async throws -> (Int, Data) {
+        guard let u = URL(string: basis + "/api/hochladen" + pfad) else { throw Online.Fehler(text: "Die Adresse der Abo-Fassung stimmt nicht.") }
+        var r = URLRequest(url: u)
+        r.httpMethod = art
+        r.setValue("Bearer " + schluessel, forHTTPHeaderField: "Authorization")
+        if let typ { r.setValue(typ, forHTTPHeaderField: "Content-Type") }
+        if let von { r.setValue(von, forHTTPHeaderField: "X-Von") }
+        let (d, a): (Data, URLResponse)
+        if let daten { (d, a) = try await sitzung.upload(for: r, from: daten) } else { (d, a) = try await sitzung.data(for: r) }
+        return ((a as? HTTPURLResponse)?.statusCode ?? 0, d)
+    }
+
+    /// Alle Dateien online, mit Größe, Zeitpunkt und Herkunft (mac/roboter).
+    static func liste(_ schluessel: String, basis: String = basis) async throws -> [String: Datei] {
+        let (c, d) = try await anfrage("GET", "", schluessel, basis: basis)
+        guard c == 200, let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any], let l = o["dateien"] as? [[String: Any]] else {
+            throw Online.Fehler(text: c == 401 ? "Der Hochlade-Schlüssel für die Abo-Fassung stimmt nicht." : "Die Abo-Fassung antwortet nicht (Fehler \(c)).")
+        }
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return Dictionary(l.compactMap { e in (e["name"] as? String).map { ($0, Datei(groesse: e["groesse"] as? Int ?? 0, zeit: (e["zeit"] as? String).flatMap { f.date(from: $0) }, von: e["von"] as? String)) } }, uniquingKeysWith: { a, _ in a })
+    }
+
+    static func sende(_ name: String, _ daten: Data, _ schluessel: String, von: String, basis: String = basis) async throws {
+        let typ = name.hasSuffix(".json") ? "application/json" : name.hasSuffix(".mp4") ? "video/mp4" : "image/jpeg"
+        let (c, _) = try await anfrage("PUT", "/" + name, schluessel, daten: daten, typ: typ, von: von, basis: basis)
+        guard c == 200 else { throw Online.Fehler(text: "Hochladen zur Abo-Fassung fehlgeschlagen (Fehler \(c)).") }
+    }
+
+    /// Große Filme (Dokus) in Teilen zu je 50 MiB: Cloudflare nimmt je Anfrage höchstens 100 MB an, R2 will gleich große Teile (außer dem letzten).
+    /// Ein Teil darf zweimal scheitern; geht es gar nicht, wird abgebrochen und beim nächsten Mal von vorn begonnen.
+    static func sendeInTeilen(_ name: String, _ datei: URL, _ schluessel: String, von: String, basis: String = basis) async throws {
+        let groesse = 50 * 1024 * 1024
+        let (c, d) = try await anfrage("POST", "/\(name)?teile=start", schluessel, von: von, basis: basis)
+        guard c == 200, let id = (try? JSONSerialization.jsonObject(with: d) as? [String: Any])?["id"] as? String,
+              let ide = id.addingPercentEncoding(withAllowedCharacters: .alphanumerics) else { throw Online.Fehler(text: "Hochladen zur Abo-Fassung fehlgeschlagen (Fehler \(c)).") }
+        let h = try FileHandle(forReadingFrom: datei)
+        defer { try? h.close() }
+        do {
+            var teile: [[String: Any]] = [], nr = 1
+            while let stueck = try h.read(upToCount: groesse), !stueck.isEmpty {
+                var etag: String?
+                for versuch in 0..<3 where etag == nil {
+                    if versuch > 0 { try await Task.sleep(nanoseconds: 5_000_000_000) }
+                    if let (c, d) = try? await anfrage("PUT", "/\(name)?id=\(ide)&nr=\(nr)", schluessel, daten: stueck, typ: "application/octet-stream", basis: basis), c == 200 {
+                        etag = (try? JSONSerialization.jsonObject(with: d) as? [String: Any])?["etag"] as? String
+                    }
+                }
+                guard let etag else { throw Online.Fehler(text: "Hochladen einer Doku zur Abo-Fassung fehlgeschlagen.") }
+                teile.append(["nr": nr, "etag": etag]); nr += 1
+            }
+            let (c, _) = try await anfrage("POST", "/\(name)?teile=fertig&id=\(ide)", schluessel, daten: try JSONSerialization.data(withJSONObject: ["teile": teile]), typ: "application/json", basis: basis)
+            guard c == 200 else { throw Online.Fehler(text: "Hochladen einer Doku zur Abo-Fassung fehlgeschlagen (Fehler \(c)).") }
+        } catch {
+            _ = try? await anfrage("DELETE", "/\(name)?id=\(ide)", schluessel, basis: basis)
+            throw error
+        }
+    }
+
+    static func hole(_ name: String, _ schluessel: String, basis: String = basis) async throws -> Data? {
+        let (c, d) = try await anfrage("GET", "/" + name, schluessel, basis: basis)
+        if c == 404 { return nil }
+        guard c == 200 else { throw Online.Fehler(text: "Die Abo-Fassung antwortet nicht (Fehler \(c)).") }
+        return d
+    }
+
+    static func loesche(_ name: String, _ schluessel: String, basis: String = basis) async throws {
+        _ = try await anfrage("DELETE", "/" + name, schluessel, basis: basis)
+    }
+
+    /// Dokus (Ordner „NewsRadar Dokus“, nur Abo-Fassung): fehlende Dateien hochladen (große in Teilen), dann dokus.json, alte entfernen.
+    /// Läuft getrennt von den Meldungen, weil eine lange Doku Minuten braucht. `stand` ist die Prüfsumme des letzten Uploads.
+    static func ladeHochDokus(_ dokus: (liste: Data, dateien: [String: URL], summe: String), schluessel: String, stand: String?, basis: String = basis) async throws -> String {
+        guard dokus.summe != stand else { return dokus.summe }
+        let online = try await liste(schluessel, basis: basis)
+        for (name, datei) in dokus.dateien.sorted(by: { $0.key < $1.key }) where online[name] == nil {
+            let g = (try? datei.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            if g > (Int(ProcessInfo.processInfo.environment["NEWSRADAR_TEILE_AB"] ?? "") ?? 90_000_000) { try await sendeInTeilen(name, datei, schluessel, von: "mac", basis: basis) }
+            else { try await sende(name, try Data(contentsOf: datei), schluessel, von: "mac", basis: basis) }
+        }
+        try await sende("dokus.json", dokus.liste, schluessel, von: "mac", basis: basis)
+        for name in online.keys where name.hasPrefix("dokus/") && dokus.dateien[name] == nil { try? await loesche(name, schluessel, basis: basis) }
+        return dokus.summe
+    }
+
+    // MARK: Freunde (kostenloser Zugang, nur vom Mac)
+
+    struct Freund: Identifiable, Equatable { let email: String; let angelegt: Date; var id: String { email } }
+
+    private static func freundeAnfrage(_ art: String, _ schluessel: String, email: String? = nil) async throws -> Data {
+        var k = URLComponents(string: basis + "/api/freunde")!
+        if art == "DELETE", let email { k.queryItems = [URLQueryItem(name: "email", value: email)] }
+        var r = URLRequest(url: k.url!)
+        r.httpMethod = art
+        r.setValue("Bearer " + schluessel, forHTTPHeaderField: "Authorization")
+        if art == "POST", let email {
+            r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            r.httpBody = try JSONSerialization.data(withJSONObject: ["email": email])
+        }
+        let (d, a) = try await sitzung.data(for: r)
+        let c = (a as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(c) else {
+            let text = (try? JSONSerialization.jsonObject(with: d) as? [String: Any])?["fehler"] as? String
+            throw Online.Fehler(text: text ?? "Die Abo-Fassung antwortet nicht (Fehler \(c)).")
+        }
+        return d
+    }
+
+    static func freunde(_ schluessel: String) async throws -> [Freund] {
+        let d = try await freundeAnfrage("GET", schluessel)
+        let l = ((try? JSONSerialization.jsonObject(with: d) as? [String: Any])?["freunde"] as? [[String: Any]]) ?? []
+        return l.compactMap { e in (e["email"] as? String).map { Freund(email: $0, angelegt: Date(timeIntervalSince1970: e["angelegt"] as? Double ?? 0)) } }
+    }
+    static func ladeEin(_ email: String, _ schluessel: String) async throws { _ = try await freundeAnfrage("POST", schluessel, email: email) }
+    static func entferne(_ email: String, _ schluessel: String) async throws { _ = try await freundeAnfrage("DELETE", schluessel, email: email) }
+
+    /// Mac: Meldungen, Videoliste, Sonntags-Special und fehlende Videos hochladen, alte Videos entfernen. `stand` ist die Prüfsumme des letzten Uploads.
+    static func ladeHoch(news: (daten: Data, pruefsumme: String), videos: (liste: Data, dateien: [String: URL], summe: String), special: Data? = nil, schnaeppchen: Data? = nil, schluessel: String, stand: String?) async throws -> String {
+        let gesamt = Online.summe(Data((news.pruefsumme + videos.summe + (special.map { Online.summe($0) } ?? "") + (schnaeppchen.map { "|s|" + Online.summe($0) } ?? "")).utf8))
+        guard gesamt != stand else { return gesamt }
+        let online = try await liste(schluessel)
+        for (name, datei) in videos.dateien.sorted(by: { $0.key < $1.key }) where online[name] == nil {
+            try await sende(name, try Data(contentsOf: datei), schluessel, von: "mac")
+        }
+        try await sende("videos.json", videos.liste, schluessel, von: "mac")
+        if let special { try await sende("special.json", special, schluessel, von: "mac") }
+        if let schnaeppchen { try await sende("schnaeppchen.json", schnaeppchen, schluessel, von: "mac") }
+        else if online["special.json"] != nil { try? await loesche("special.json", schluessel) }
+        try await sende("news.json", news.daten, schluessel, von: "mac")
+        for name in online.keys where name.hasPrefix("videos/") && videos.dateien[name] == nil { try? await loesche(name, schluessel) }
+        return gesamt
+    }
+}
+
 enum Schluesselbund {
     enum Was: String { case token = "github", passwort = "lesepasswort" }
     private static func suche(_ w: Was) -> [String: Any] { [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "NewsRadar Online", kSecAttrAccount as String: w.rawValue] }
@@ -822,6 +984,14 @@ enum Schluesselbund {
         return SecItemAdd(q as CFDictionary, nil) == errSecSuccess
     }
     static func loesche() { for w in [Was.token, .passwort] { SecItemDelete(suche(w) as CFDictionary) } }
+    /// Hochlade-Schlüssel der Abo-Fassung (legt der Nutzer mit Werkzeug/geheimnisse.sh an).
+    static func liesAbo() -> String? {
+        if let t = ProcessInfo.processInfo.environment["NEWSRADAR_ABO_SCHLUESSEL"] { return t }
+        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "NewsRadar Cloudflare", kSecAttrAccount as String: "hochladen", kSecReturnData as String: true]
+        var r: CFTypeRef?
+        guard SecItemCopyMatching(q as CFDictionary, &r) == errSecSuccess, let d = r as? Data else { return nil }
+        return String(data: d, encoding: .utf8)
+    }
 }
 
 // ===== Roboter.swift =====
@@ -839,10 +1009,46 @@ enum Roboter {
         catch { print("Fehler: " + ((error as? Online.Fehler)?.text ?? "Unerwarteter Fehler.")); exit(1) }
     }
 
+    /// Holt die Schlagzeilen höchstens einmal je Lauf, auch wenn GitHub und die Abo-Fassung beide etwas brauchen.
+    final class Vorrat: @unchecked Sendable {
+        private var ergebnisse: [Feeds.Ergebnis]?
+        func hole() async throws -> [Feeds.Ergebnis] {
+            if let e = ergebnisse { return e }
+            let e = await Feeds.holeAlle(Quelle.vorgabe, suchthemen: [], marken: Marken())
+            guard e.contains(where: { $0.fehler == nil }) else { throw Online.Fehler(text: "Keine Quelle erreichbar.") }
+            ergebnisse = e
+            return e
+        }
+        var nichtErreichbar: String {
+            let aus = (ergebnisse ?? []).filter { $0.fehler != nil }.map { "\($0.quelle.name) (\($0.fehler!))" }
+            return aus.isEmpty ? "" : " Nicht erreichbar: " + aus.joined(separator: ", ")
+        }
+    }
+
     static func lauf() async throws -> String {
         func wert(_ n: String) -> String { (ProcessInfo.processInfo.environment[n] ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
         let token = wert("ZIEL_SCHLUESSEL"), passwort = wert("LESEPASSWORT").lowercased(), ziel = wert("ZIEL_PROJEKT")
-        guard !token.isEmpty, !passwort.isEmpty, !ziel.isEmpty else { throw Online.Fehler(text: "ZIEL_SCHLUESSEL oder LESEPASSWORT fehlt in den Einstellungen dieses Projekts.") }
+        let abo = wert("ABO_SCHLUESSEL"), aboBasis = wert("ABO_ADRESSE").isEmpty ? Abo.basis : wert("ABO_ADRESSE")
+        let github = !token.isEmpty && !passwort.isEmpty && !ziel.isEmpty
+        guard github || !abo.isEmpty else { throw Online.Fehler(text: "ZIEL_SCHLUESSEL und LESEPASSWORT oder ABO_SCHLUESSEL fehlen in den Einstellungen dieses Projekts.") }
+        let vonHand = wert("GITHUB_EVENT_NAME") == "workflow_dispatch"
+        let vorrat = Vorrat()
+        var berichte: [String] = [], fehler = false
+        if github {
+            do { berichte.append("GitHub: " + (try await laufGitHub(token: token, passwort: passwort, ziel: ziel, vonHand: vonHand, vorrat: vorrat))) }
+            catch { berichte.append("GitHub: Fehler: " + ((error as? Online.Fehler)?.text ?? "Unerwarteter Fehler.")); fehler = true }
+        }
+        if !abo.isEmpty {
+            do { berichte.append("Abo: " + (try await laufAbo(schluessel: abo, basis: aboBasis, vonHand: vonHand, vorrat: vorrat))) }
+            catch { berichte.append("Abo: Fehler: " + ((error as? Online.Fehler)?.text ?? "Unerwarteter Fehler.")); fehler = true }
+        }
+        let text = berichte.joined(separator: " | ") + vorrat.nichtErreichbar
+        if fehler { throw Online.Fehler(text: text) }
+        return text
+    }
+
+    /// Bisherige Fassung bei GitHub Pages (verschlüsselt, ein Passwort für alle).
+    static func laufGitHub(token: String, passwort: String, ziel: String, vonHand: Bool, vorrat: Vorrat) async throws -> String {
         let p = "/repos/\(ziel)", zweig = "main", jetzt = Date()
 
         // Wer hat zuletzt hochgeladen, und wann?
@@ -851,11 +1057,10 @@ enum Roboter {
               let baum = (i["tree"] as? [String: Any])?["sha"] as? String,
               let zeit = ((i["committer"] as? [String: Any])?["date"] as? String).flatMap({ ISO8601DateFormatter().date(from: $0) })
         else { throw Online.Fehler(text: "Die Online-App wurde nicht gefunden (Fehler \(c)).") }
-        if wert("GITHUB_EVENT_NAME") != "workflow_dispatch", i["message"] as? String != kennung, jetzt.timeIntervalSince(zeit) < ruhe { return "Der Mac ist aktiv. Nichts zu tun." }
+        if !vonHand, i["message"] as? String != kennung, jetzt.timeIntervalSince(zeit) < ruhe { return "Der Mac ist aktiv. Nichts zu tun." }
 
         let alt = try Online.entschluesselt(try await holeNachrichten(p, baum, token), passwort: passwort)
-        let ergebnisse = await Feeds.holeAlle(Quelle.vorgabe, suchthemen: [], marken: Marken())
-        guard ergebnisse.contains(where: { $0.fehler == nil }) else { throw Online.Fehler(text: "Keine Quelle erreichbar.") }
+        let ergebnisse = try await vorrat.hole()
         let themen = neuerStand(alt.paket, ergebnisse.flatMap(\.meldungen), jetzt: jetzt)
         let n = inhalt(alt.paket, themen, jetzt: jetzt)
         let geheim = try Online.verschluesselt(n.daten, passwort: passwort, salz: alt.salz)
@@ -867,8 +1072,24 @@ enum Roboter {
         let (_, danach) = try await Online.anfrage("GET", p + "/branches/\(zweig)", token)
         guard (danach["commit"] as? [String: Any])?["sha"] as? String == sha else { return "Der Mac war schneller. Sein Stand bleibt." }
         _ = try await Online.verlange("PATCH", p + "/git/refs/heads/\(zweig)", token, ["sha": neu, "force": true], "ref")
-        let aus = ergebnisse.filter { $0.fehler != nil }.map { "\($0.quelle.name) (\($0.fehler!))" }
-        return "Fertig: \(n.anzahl) Meldungen." + (aus.isEmpty ? "" : " Nicht erreichbar: " + aus.joined(separator: ", "))
+        return "Fertig: \(n.anzahl) Meldungen."
+    }
+
+    /// Abo-Fassung bei Cloudflare: gleiche Regel (der Mac hat Vorrang), Inhalt unverschlüsselt.
+    static func laufAbo(schluessel: String, basis: String, vonHand: Bool, vorrat: Vorrat) async throws -> String {
+        let jetzt = Date()
+        let online = try await Abo.liste(schluessel, basis: basis)
+        if !vonHand, let d = online["news.json"], d.von == "mac", let z = d.zeit, jetzt.timeIntervalSince(z) < ruhe { return "Der Mac ist aktiv. Nichts zu tun." }
+        guard let roh = try await Abo.hole("news.json", schluessel, basis: basis) else { throw Online.Fehler(text: "Die Abo-Fassung enthält noch keine Nachrichten.") }
+        let k = JSONDecoder()
+        k.dateDecodingStrategy = .iso8601
+        guard let alt = try? k.decode(Online.Paket.self, from: roh) else { throw Online.Fehler(text: "Die Nachrichten der Abo-Fassung ließen sich nicht lesen.") }
+        let ergebnisse = try await vorrat.hole()
+        let n = inhalt(alt, neuerStand(alt, ergebnisse.flatMap(\.meldungen), jetzt: jetzt), jetzt: jetzt)
+        // Kam inzwischen etwas vom Mac, bleibt sein Stand
+        if !vonHand, let d = try await Abo.liste(schluessel, basis: basis)["news.json"], d.von == "mac", let z = d.zeit, jetzt.timeIntervalSince(z) < ruhe { return "Der Mac war schneller. Sein Stand bleibt." }
+        try await Abo.sende("news.json", n.daten, schluessel, von: "roboter", basis: basis)
+        return "Fertig: \(n.anzahl) Meldungen."
     }
 
     private static func holeNachrichten(_ p: String, _ baum: String, _ token: String) async throws -> Data {
@@ -881,7 +1102,7 @@ enum Roboter {
 
     /// Der neue Inhalt. Die Uhrzeit für „Neueste“ aus dem alten Stand bleibt, wenn sie früher ist: Der Roboter kennt nur die 25 neuesten Berichte je Thema.
     static func inhalt(_ alt: Online.Paket, _ themen: [Thema], jetzt: Date) -> (daten: Data, pruefsumme: String, anzahl: Int) {
-        Online.inhalt(themen, jetzt: jetzt, frueher: Dictionary(alt.artikel.compactMap { a in a.neu.map { (a.id, $0) } }, uniquingKeysWith: min))
+        Online.inhalt(themen, jetzt: jetzt, frueher: Dictionary(alt.artikel.compactMap { a in a.neu.map { (a.id, $0) } }, uniquingKeysWith: min), blaulicht: alt.blaulicht)
     }
 
     /// Baut aus dem bisherigen Stand und den frischen Schlagzeilen den neuen Stand. Texte vom Mac bleiben erhalten.
